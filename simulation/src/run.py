@@ -18,9 +18,12 @@ ENSEMBLES = ('canonical', 'grand_canonical')
 def _canonical(path, *, opening_angle, E_AB, box_area, N, n_equil, n_prod,
                sample_interval, seed, kT, E_AA, E_BB, rep_A, dt,
                checkpoint_interval, equilibration_sample_interval, precision, resume,
-               initial_condition, neighbor_list, chain_length, chain_steps, sy_steps):
+               initial_condition, neighbor_list, chain_length, chain_steps, sy_steps,
+               opening_stiffness=None, opening_wall=None, preassembled_ring_size=None,
+               thermostat=None, langevin_gamma=1.0, opening_min=None):
     import jax
-    from base.initial_conditions import preassembled_rings, rsa_2d
+    from base.energy import OPENING_WALL, OPENING_MIN
+    from base.initial_conditions import preassembled_rings, rsa_2d, ring_size_for_angle
     from base.params import SimpleParams
     from simulation.src.canonical_md import run_many_particle_md
 
@@ -30,8 +33,16 @@ def _canonical(path, *, opening_angle, E_AB, box_area, N, n_equil, n_prod,
                           morse_r0=0.0, rep_A=rep_A, rep_alpha=2.5, morse_rcut=0.38,
                           r_patch=1.0)
     params.alpha = float(opening_angle)
+    openings = None
     if initial_condition == 'preassembled':
-        positions, orientations = preassembled_rings(N, L, opening_angle, seed=seed)
+        # rings of the requested size (default: the size matching the opening angle)
+        k = (ring_size_for_angle(opening_angle) if preassembled_ring_size is None
+             else int(preassembled_ring_size))
+        ring_angle = np.pi * (k - 2) / k
+        positions, orientations = preassembled_rings(N, L, ring_angle, seed=seed)
+        if opening_stiffness is not None:
+            # flexible particles start closed: every opening at the ring's angle
+            openings = np.full(len(orientations), ring_angle)
     elif initial_condition == 'dispersed':
         positions, orientations = rsa_2d(N, L, seed=seed, centered=False)
     else:
@@ -44,7 +55,13 @@ def _canonical(path, *, opening_angle, E_AB, box_area, N, n_equil, n_prod,
         trajectory_path=path, resume=resume, precision=precision,
         checkpoint_interval=checkpoint_interval, seed=seed,
         initial_condition=initial_condition, neighbor_list=neighbor_list,
-        chain_length=chain_length, chain_steps=chain_steps, sy_steps=sy_steps)
+        chain_length=chain_length, chain_steps=chain_steps, sy_steps=sy_steps,
+        opening_stiffness=opening_stiffness,
+        opening_wall=OPENING_WALL if opening_wall is None else opening_wall,
+        initial_openings=openings,
+        thermostat=thermostat or ('nose_hoover' if opening_stiffness is None else 'langevin'),
+        langevin_gamma=langevin_gamma,
+        opening_min=OPENING_MIN if opening_min is None else opening_min)
 
 
 def _grand_canonical(path, *, opening_angle, E_AB, box_area, N_init, mu, n_equil,
@@ -87,7 +104,9 @@ def run_simulation(ensemble, path, *, opening_angle, E_AB, box_area, n_equil, n_
                    equilibration_sample_interval=0, precision='float64', resume=False,
                    verbose=False, initial_condition='dispersed', dump_md_energies=False,
                    md_energy_chunks=10, neighbor_list=True, chain_length=5, chain_steps=2,
-                   sy_steps=3):
+                   sy_steps=3, opening_stiffness=None, opening_wall=None,
+                   preassembled_ring_size=None, thermostat=None, langevin_gamma=1.0,
+                   opening_min=None):
     """Run one simulation of the given ensemble into the HDF5 file ``path``.
 
     Canonical needs ``N`` (and ``dt``); grand canonical needs ``mu`` (and
@@ -100,7 +119,13 @@ def run_simulation(ensemble, path, *, opening_angle, E_AB, box_area, n_equil, n_
     defaults to each engine's own value.  Returns the engine's result (final MD
     state for canonical, result dict for grand canonical).  Canonical only:
     ``neighbor_list=False`` falls back to the dense O(N^2) energy;
-    ``chain_length`` / ``chain_steps`` / ``sy_steps`` set the Nose-Hoover chain.
+    ``chain_length`` / ``chain_steps`` / ``sy_steps`` set the Nose-Hoover chain;
+    ``opening_stiffness`` (K) turns on the elastic opening angle, with
+    ``opening_wall`` the stiffness of the walls that keep it in
+    ``(opening_min, pi)`` (default ``base.energy.OPENING_MIN`` = 60 deg); ``preassembled_ring_size``
+    picks the ring size of a pre-assembled start.  ``thermostat`` defaults to the
+    Nose-Hoover chain for rigid and Langevin (friction ``langevin_gamma``) for
+    flexible particles.
     """
     if ensemble not in ENSEMBLES:
         raise ValueError(f"ensemble must be one of {ENSEMBLES}, got {ensemble!r}")
@@ -114,7 +139,11 @@ def run_simulation(ensemble, path, *, opening_angle, E_AB, box_area, n_equil, n_
             raise ValueError("canonical ensemble requires N")
         return _canonical(path, **common, N=int(N), dt=dt, neighbor_list=neighbor_list,
                           chain_length=chain_length, chain_steps=chain_steps,
-                          sy_steps=sy_steps,
+                          sy_steps=sy_steps, opening_stiffness=opening_stiffness,
+                          opening_wall=opening_wall,
+                          preassembled_ring_size=preassembled_ring_size,
+                          thermostat=thermostat, langevin_gamma=langevin_gamma,
+                          opening_min=opening_min,
                           rep_A=10_000.0 if rep_A is None else rep_A,
                           checkpoint_interval=checkpoint_interval or 200_000)
     if mu is None:

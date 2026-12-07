@@ -21,6 +21,14 @@ Contents:
 3. :func:`build_pair_energy_fn` — the single JAX-MD ``rigid_body.point_energy``
    builder (soft-sphere core repulsion + Morse patch attraction) shared by every
    canonical-ensemble MD driver.
+
+4. Elastic opening angle: :func:`opening_energy`, :func:`flexible_points`,
+   :func:`build_flexible_energy_fn` and its neighbor-list twin
+   :func:`build_flexible_energy_fn_neighbor_list`.  Each particle carries its own
+   opening angle ``theta_i`` with energy ``K/2 (theta_i - theta_0)^2`` plus stiff
+   walls keeping ``theta_i`` in ``(OPENING_MIN, OPENING_MAX) = (60, 180) deg``; the state is a plain ``(N, 4)``
+   array ``(x, y, orientation, opening)``.  Patches of the same particle do not
+   interact (as in ``analysis.elastic_partition``).
 """
 
 from typing import Callable
@@ -307,30 +315,10 @@ def build_pair_energy_fn_neighbor_list(
                          'must not exceed it')
     shape = thetas_to_shape(thetas, radius=center_radius)
 
-    _, soft_fn = jmd_energy.soft_sphere_neighbor_list(
-        displacement, box_size, sigma=core_sigma, epsilon=rep_A,
-        alpha=CORE_EXPONENT, dr_threshold=dr_threshold,
-    )
-    _, morse_fn = jmd_energy.morse_neighbor_list(
-        displacement, box_size, species=n_patch, sigma=0.0, epsilon=eng_mat,
-        alpha=alpha_morse, r_onset=r_onset, r_cutoff=r_cutoff,
-        dr_threshold=dr_threshold,
-    )
-    # The lists are built here with plain-float settings: jax-md's helpers hand
-    # them jnp scalars, which jit cannot compare as static metadata when a second
-    # system re-enters a cached jitted function.
-    def different_particle(idx):
-        n = idx.shape[0]
-        same = idx // n_patch == (jnp.arange(n) // n_patch)[:, None]
-        return jnp.where(same, n, idx)
-
-    common = dict(capacity_multiplier=float(capacity_multiplier),
-                  format=partition.OrderedSparse)
-    soft_list = partition.neighbor_list(
-        displacement, L, float(core_sigma), float(dr_threshold), **common)
-    morse_list = partition.neighbor_list(
-        displacement, L, float(r_cutoff), float(dr_threshold),
-        custom_mask_function=different_particle, **common)
+    soft_list, morse_list, pair_energy = _centre_patch_lists(
+        displacement, L, n_patch, eng_mat, rep_A=rep_A, alpha_morse=alpha_morse,
+        r_onset=r_onset, r_cutoff=r_cutoff, core_sigma=core_sigma,
+        dr_threshold=dr_threshold, capacity_multiplier=capacity_multiplier)
 
     def split(body):
         pts, _ = rigid_body.union_to_points(body, shape, None)
@@ -364,9 +352,186 @@ def build_pair_energy_fn_neighbor_list(
 
     def energy_fn(body, neighbor, **kwargs):
         centres, patches = split(body)
-        patch_species = jnp.tile(jnp.arange(n_patch), centres.shape[0])
-        return (soft_fn(centres, neighbor.soft)
-                + morse_fn(patches, neighbor.morse, species=patch_species)
-                + centres.shape[0] * E_intra)
+        return pair_energy(centres, patches, neighbor) + centres.shape[0] * E_intra
 
     return partition.NeighborListFns(allocate, update), energy_fn, shift
+
+
+def _centre_patch_lists(displacement, L, n_patch, eng_mat, *, rep_A, alpha_morse,
+                        r_onset, r_cutoff, core_sigma, dr_threshold,
+                        capacity_multiplier):
+    """The centre-centre and patch-patch Verlet lists shared by the rigid and the
+    flexible neighbor-list energies, and ``pair_energy(centres, patches, lists)``
+    (core repulsion + Morse between patches of different particles; ``patches``
+    is ``(n_patch * N, 2)`` with each particle's patches consecutive)."""
+    _, soft_fn = jmd_energy.soft_sphere_neighbor_list(
+        displacement, L, sigma=core_sigma, epsilon=rep_A,
+        alpha=CORE_EXPONENT, dr_threshold=dr_threshold,
+    )
+    _, morse_fn = jmd_energy.morse_neighbor_list(
+        displacement, L, species=n_patch, sigma=0.0, epsilon=eng_mat,
+        alpha=alpha_morse, r_onset=r_onset, r_cutoff=r_cutoff,
+        dr_threshold=dr_threshold,
+    )
+    # The lists are built here with plain-float settings: jax-md's helpers hand
+    # them jnp scalars, which jit cannot compare as static metadata when a second
+    # system re-enters a cached jitted function.
+    def different_particle(idx):
+        n = idx.shape[0]
+        same = idx // n_patch == (jnp.arange(n) // n_patch)[:, None]
+        return jnp.where(same, n, idx)
+
+    common = dict(capacity_multiplier=float(capacity_multiplier),
+                  format=partition.OrderedSparse)
+    soft_list = partition.neighbor_list(
+        displacement, L, float(core_sigma), float(dr_threshold), **common)
+    morse_list = partition.neighbor_list(
+        displacement, L, float(r_cutoff), float(dr_threshold),
+        custom_mask_function=different_particle, **common)
+
+    def pair_energy(centres, patches, neighbor):
+        patch_species = jnp.tile(jnp.arange(n_patch), centres.shape[0])
+        return (soft_fn(centres, neighbor.soft)
+                + morse_fn(patches, neighbor.morse, species=patch_species))
+
+    return soft_list, morse_list, pair_energy
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 4. Elastic opening angle (flexible two-patch particles)
+# ══════════════════════════════════════════════════════════════════════════
+
+#: Stiffness (kT/rad^2) of the walls that keep each opening angle in
+#: ``(OPENING_MIN, OPENING_MAX)``, matching the truncated Gaussian of
+#: ``analysis.elastic_partition`` (run with ``theta_min=OPENING_MIN``).
+OPENING_WALL = 1.0e3
+#: Lower bound of the opening angle.  Below ~60 deg the two patches of a particle
+#: are close enough to bind one partner patch together, and two particles can
+#: collapse into a dimer whose four patches overlap (2 AB + AA + BB bonds), which
+#: breaks the one-bond-per-patch cluster model.  60 deg (the triangle's angle)
+#: keeps the patch sites at least one core radius apart.
+OPENING_MIN = np.pi / 3
+OPENING_MAX = np.pi
+
+
+def opening_energy(opening, theta0, stiffness, wall=OPENING_WALL,
+                   opening_min=OPENING_MIN, opening_max=OPENING_MAX):
+    """Per-particle internal energy ``K/2 (theta - theta0)^2`` plus quadratic
+    walls of stiffness ``wall`` outside ``(opening_min, opening_max)``.  numpy or
+    jax arrays."""
+    xp = _xp(opening)
+    out_hi = xp.maximum(opening - opening_max, 0.0)
+    out_lo = xp.maximum(opening_min - opening, 0.0)
+    return (0.5 * stiffness * (opening - theta0) ** 2
+            + 0.5 * wall * (out_hi ** 2 + out_lo ** 2))
+
+
+def flexible_points(q, center_radius=CENTER_RADIUS):
+    """Centres ``(N, 2)`` and patches ``(2N, 2)`` (A_0, B_0, A_1, B_1, ...) of the
+    flexible state ``q = (x, y, orientation, opening)``: patch A along the
+    orientation, patch B ``opening`` counter-clockwise from it."""
+    c, phi, th = q[:, :2], q[:, 2], q[:, 3]
+    a = c + center_radius * jnp.stack([jnp.cos(phi), jnp.sin(phi)], axis=-1)
+    b = c + center_radius * jnp.stack([jnp.cos(phi + th), jnp.sin(phi + th)], axis=-1)
+    return c, jnp.stack([a, b], axis=1).reshape(-1, 2)
+
+
+def flexible_shift(box_size):
+    """``shift_fn(q, dq)`` for the flexible state: periodic in the centre, free in
+    the two angles."""
+    _, periodic_shift = space.periodic(box_size)
+
+    def shift(q, dq, **kwargs):
+        return jnp.concatenate([periodic_shift(q[:, :2], dq[:, :2], **kwargs),
+                                q[:, 2:] + dq[:, 2:]], axis=1)
+    return shift
+
+
+def build_flexible_energy_fn(eng_mat, box_size, *, theta0, stiffness, rep_A,
+                             wall=OPENING_WALL, opening_min=OPENING_MIN,
+                             opening_max=OPENING_MAX, alpha_morse=ALPHA,
+                             r_onset=MORSE_R_ONSET, r_cutoff=MORSE_R_CUTOFF,
+                             center_radius=CENTER_RADIUS):
+    """
+    Dense O(N^2) energy of flexible two-patch particles (the reference for the
+    neighbor-list version): soft-sphere core repulsion between centres, Morse
+    attraction between patches of different particles with depths ``eng_mat``
+    (2x2, A/B), and :func:`opening_energy` per particle.
+
+    Returns ``(energy_fn, shift_fn)`` acting on ``q`` of shape ``(N, 4)``.
+    """
+    displacement, _ = space.periodic(box_size)
+    eng_mat = jnp.asarray(eng_mat)
+    d_map = space.map_product(space.metric(displacement))
+
+    def energy_fn(q, **kwargs):
+        centres, patches = flexible_points(q, center_radius)
+        n = centres.shape[0]
+        r_cc = d_map(centres, centres)
+        core = soft_sphere_repulsion(jnp.where(jnp.eye(n, dtype=bool), 10.0 * center_radius, r_cc),
+                                     2.0 * center_radius, rep_A)
+        r_pp = d_map(patches, patches)
+        owner = jnp.arange(2 * n) // 2
+        kind = jnp.arange(2 * n) % 2
+        eps = eng_mat[kind[:, None], kind[None, :]]
+        other = owner[:, None] != owner[None, :]
+        morse = jnp.where(other, smooth_cutoff_weight(r_pp, r_onset, r_cutoff)
+                          * morse_well(r_pp, eps, alpha_morse), 0.0)
+        return (0.5 * jnp.sum(core) + 0.5 * jnp.sum(morse)
+                + jnp.sum(opening_energy(q[:, 3], theta0, stiffness, wall,
+                                         opening_min, opening_max)))
+
+    return energy_fn, flexible_shift(box_size)
+
+
+def build_flexible_energy_fn_neighbor_list(eng_mat, box_size, *, theta0, stiffness,
+                                           rep_A, wall=OPENING_WALL,
+                                           opening_min=OPENING_MIN, opening_max=OPENING_MAX,
+                                           alpha_morse=ALPHA,
+                                           r_onset=MORSE_R_ONSET, r_cutoff=MORSE_R_CUTOFF,
+                                           center_radius=CENTER_RADIUS,
+                                           dr_threshold=0.5, capacity_multiplier=2.0):
+    """
+    Neighbor-list twin of :func:`build_flexible_energy_fn` (same energy, O(N) per
+    step), with the centre-centre and patch-patch lists of
+    :func:`build_pair_energy_fn_neighbor_list`.
+
+    Returns ``(neighbor_fns, energy_fn, shift_fn)``; ``neighbor_fns`` and
+    ``energy_fn(q, neighbor)`` act on ``q`` of shape ``(N, 4)``.
+    """
+    displacement, _ = space.periodic(box_size)
+    L = float(box_size)
+    core_sigma = center_radius * 2
+    if float(r_cutoff) > float(core_sigma):
+        raise ValueError('lists are sized by the core diameter; Morse r_cutoff '
+                         'must not exceed it')
+    soft_list, morse_list, pair_energy = _centre_patch_lists(
+        displacement, L, 2, jnp.asarray(eng_mat), rep_A=rep_A, alpha_morse=alpha_morse,
+        r_onset=r_onset, r_cutoff=r_cutoff, core_sigma=core_sigma,
+        dr_threshold=dr_threshold, capacity_multiplier=capacity_multiplier)
+
+    def wrapped(q):
+        centres, patches = flexible_points(q, center_radius)
+        return jnp.mod(centres, L), jnp.mod(patches, L)
+
+    def allocate(q, extra_capacity=0, **kwargs):
+        centres, patches = wrapped(q)
+        return PairLists(
+            soft_list.allocate(centres, extra_capacity=extra_capacity, **kwargs),
+            morse_list.allocate(patches, extra_capacity=extra_capacity, **kwargs),
+            update_fn=update)
+
+    def update(q, lists, **kwargs):
+        centres, patches = wrapped(q)
+        return PairLists(
+            soft_list.update(centres, lists.soft, **kwargs),
+            morse_list.update(patches, lists.morse, **kwargs),
+            update_fn=update)
+
+    def energy_fn(q, neighbor, **kwargs):
+        centres, patches = flexible_points(q, center_radius)
+        return (pair_energy(centres, patches, neighbor)
+                + jnp.sum(opening_energy(q[:, 3], theta0, stiffness, wall,
+                                         opening_min, opening_max)))
+
+    return partition.NeighborListFns(allocate, update), energy_fn, flexible_shift(box_size)

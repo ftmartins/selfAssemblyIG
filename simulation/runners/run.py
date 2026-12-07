@@ -57,6 +57,17 @@ def parse_args(argv=None):
     c.add_argument('--nhc_chain_length', type=int, default=5, help='Nose-Hoover chain links')
     c.add_argument('--nhc_chain_steps', type=int, default=2, help='Nose-Hoover chain sub-steps')
     c.add_argument('--nhc_sy_steps', type=int, default=3, help='Suzuki-Yoshida order')
+    c.add_argument('--opening_stiffness', type=float, default=None,
+                   help='K (kT/rad^2) of the elastic opening angle; omit for rigid particles')
+    c.add_argument('--opening_wall', type=float, default=None,
+                   help='stiffness of the walls keeping each opening in (opening_min, pi)')
+    c.add_argument('--opening_min', type=float, default=None,
+                   help='lower wall of the opening angle (rad); default pi/3')
+    c.add_argument('--preassembled_ring_size', type=int, default=None,
+                   help='ring size of a pre-assembled start (default: matching the angle)')
+    c.add_argument('--thermostat', choices=['nose_hoover', 'langevin'], default=None,
+                   help='default: nose_hoover (rigid), langevin (elastic opening angle)')
+    c.add_argument('--langevin_gamma', type=float, default=1.0, help='Langevin friction')
     g = p.add_argument_group('grand canonical')
     g.add_argument('--mu', type=float, default=None, help='chemical potential (kT units)')
     g.add_argument('--N_init', type=int, default=GC.n_init)
@@ -90,7 +101,10 @@ def main(argv=None):
         initial_condition=a.initial_condition, dump_md_energies=a.dump_md_energies,
         md_energy_chunks=a.md_energy_chunks, neighbor_list=not a.dense,
         chain_length=a.nhc_chain_length, chain_steps=a.nhc_chain_steps,
-        sy_steps=a.nhc_sy_steps)
+        sy_steps=a.nhc_sy_steps, opening_stiffness=a.opening_stiffness,
+        opening_wall=a.opening_wall, preassembled_ring_size=a.preassembled_ring_size,
+        thermostat=a.thermostat, langevin_gamma=a.langevin_gamma,
+        opening_min=a.opening_min)
     print(f'Saved: {a.output}')
 
 

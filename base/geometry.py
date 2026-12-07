@@ -72,7 +72,8 @@ def patch_positions(centers, thetas, opening_angle, r_patch=CENTER_RADIUS):
     ----------
     centers : (N, 2) array
     thetas : (N,) array — body orientation (= direction of patch A)
-    opening_angle : float — angle between patch A and patch B
+    opening_angle : float or (N,) array — angle between patch A and patch B
+      (per particle in the elastic opening-angle model)
     r_patch : float — patch arm length
 
     Returns

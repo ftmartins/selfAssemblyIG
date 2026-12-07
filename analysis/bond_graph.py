@@ -20,15 +20,19 @@ Definitions (CONTEXT.md)
 Public API (small; this module imports no simulation engine)
 ------------------------------------------------------------
 ``classify_frame(positions, orientations, box_size, opening_angle,
-bond_distance=None) -> FrameStructures``
+bond_distance=None, openings=None, like_bonds=False) -> FrameStructures``
     One frame -> ``.clusters`` (list of :class:`Cluster`: kind, size,
     members), ``.cluster_id`` (N,) per-particle cluster index,
     ``.cluster_counts`` / ``.particle_counts`` (label -> count).  Mass
     conservation (particle counts sum to N) is checked; periodic boundaries
-    via a periodic cKDTree.
+    via a periodic cKDTree.  ``openings`` (N,) replaces the single opening
+    angle for flexible particles (elastic opening-angle model);
+    ``like_bonds=True`` also counts A-A and B-B patch pairs as bonds (the bond
+    rule of ``analysis.mixed_partition``).
 
 ``yields(source, phase='production', start=None, stop=None, step=None,
-bond_distance=None, n_blocks=10, opening_angle=None, box_size=None) -> Yields``
+bond_distance=None, n_blocks=10, opening_angle=None, box_size=None,
+like_bonds=False) -> Yields``
     ``source`` is a path or an open reader (HDF5 or legacy).  Frames are read
     lazily from the store and classified; ``Yields`` holds, per label,
     ``particle_yield`` / ``cluster_yield`` (mean over frames) and
@@ -36,7 +40,9 @@ bond_distance=None, n_blocks=10, opening_angle=None, box_size=None) -> Yields``
     ``n_blocks`` contiguous blocks, error = std of block means / sqrt(blocks)),
     plus per-frame series ``particle_series`` / ``cluster_series`` and
     ``n_frames``, ``n_seeds``, ``bond_distance``, ``attrs``.  Empty frames
-    (N = 0) are skipped.  Opening angle and box default to the file attrs.
+    (N = 0) are skipped.  Opening angle and box default to the file attrs;
+    per-particle opening angles stored in the frames (elastic model) are used
+    when present.
 
 ``combine_seeds(list_of_Yields) -> Yields``
     Equal-weight mean over seeds; error = seed-to-seed standard error
@@ -98,7 +104,7 @@ class FrameStructures:
 
 
 def classify_frame(positions, orientations, box_size, opening_angle,
-                   bond_distance=None):
+                   bond_distance=None, openings=None, like_bonds=False):
     """Classify every cluster of one frame (periodic square box of side
     ``box_size``).  See the module docstring for the definitions."""
     bond_distance = PATCH_RADIUS if bond_distance is None else float(bond_distance)
@@ -108,18 +114,30 @@ def classify_frame(positions, orientations, box_size, opening_angle,
     if n == 0:
         return FrameStructures(0, [], np.zeros(0, int))
     L = float(box_size)
-    pA, pB = patch_positions(pos, ori, opening_angle, CENTER_RADIUS)
+    theta = opening_angle if openings is None else np.asarray(openings, float).reshape(-1)
+    pA, pB = patch_positions(pos, ori, theta, CENTER_RADIUS)
     # boxsize needs coordinates in [0, L); round-off can land exactly on L
     pA, pB = np.mod(pA, L), np.mod(pB, L)
     pA[pA >= L], pB[pB >= L] = 0.0, 0.0
     tA, tB = cKDTree(pA, boxsize=L), cKDTree(pB, boxsize=L)
-    d = tA.sparse_distance_matrix(tB, bond_distance, output_type='ndarray')
-    keep = (d['v'] < bond_distance) & (d['i'] != d['j'])
-    ia, jb = d['i'][keep], d['j'][keep]           # A of ia bonded to B of jb
+
+    def pairs(t1, t2):
+        d = t1.sparse_distance_matrix(t2, bond_distance, output_type='ndarray')
+        keep = (d['v'] < bond_distance) & (d['i'] != d['j'])
+        return d['i'][keep], d['j'][keep]
+
+    ia, jb = pairs(tA, tB)                        # A of ia bonded to B of jb
     a_bonded = np.zeros(n, bool)
     b_bonded = np.zeros(n, bool)
     a_bonded[ia], b_bonded[jb] = True, True
-    adj = coo_matrix((np.ones(len(ia)), (ia, jb)), shape=(n, n))
+    rows, cols = [ia], [jb]
+    if like_bonds:
+        for t, bonded in ((tA, a_bonded), (tB, b_bonded)):
+            i, j = pairs(t, t)                    # both orders of each like pair
+            bonded[i] = True
+            rows.append(i), cols.append(j)
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    adj = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
     ncomp, comp = connected_components(adj, directed=False)
     both = a_bonded & b_bonded
     clusters = []
@@ -173,7 +191,8 @@ def _summarise(series, n_blocks):
 
 
 def yields(source, phase='production', start=None, stop=None, step=None,
-           bond_distance=None, n_blocks=10, opening_angle=None, box_size=None):
+           bond_distance=None, n_blocks=10, opening_angle=None, box_size=None,
+           like_bonds=False):
     """Particle and cluster yields (with block-averaged errors) of a trajectory."""
     owned = isinstance(source, (str, bytes)) or hasattr(source, '__fspath__')
     reader = open_trajectory(source) if owned else source
@@ -190,7 +209,8 @@ def yields(source, phase='production', start=None, stop=None, step=None,
     for fr in frames:
         if fr.N == 0:
             continue
-        s = classify_frame(fr.positions, fr.orientations, L, theta, bd)
+        s = classify_frame(fr.positions, fr.orientations, L, theta, bd,
+                           openings=getattr(fr, 'openings', None), like_bonds=like_bonds)
         per_frame.append((fr.N, s.particle_counts, s.cluster_counts))
     if not per_frame:
         raise ValueError('no non-empty frames to analyse')

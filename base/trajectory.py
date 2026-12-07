@@ -76,6 +76,7 @@ class Frame:
     kinetic_energy: float
     N: int
     step: int
+    openings: np.ndarray = None    # (N,) per-particle opening angles (elastic model only)
 
 
 def _clean_attr(v):
@@ -144,7 +145,9 @@ class TrajectoryWriter:
             self._f.attrs[k] = _clean_attr(v)
 
     def append_frame(self, positions, orientations, potential_energy, step,
-                     phase='production', kinetic_energy=np.nan):
+                     phase='production', kinetic_energy=np.nan, openings=None):
+        """Append one frame.  ``openings`` (N,) are the per-particle opening
+        angles of the elastic model; a file stores them for every frame or none."""
         g = self._f[phase]
         pos = np.asarray(positions).reshape(-1, 2)
         ori = np.asarray(orientations).reshape(-1)
@@ -152,6 +155,18 @@ class TrajectoryWriter:
         if len(ori) != n:
             raise ValueError('positions and orientations disagree on N')
         self._ensure_flat(g, n)
+        if openings is not None:
+            opn = np.asarray(openings).reshape(-1)
+            if len(opn) != n:
+                raise ValueError('positions and openings disagree on N')
+            if 'openings' not in g:
+                if len(g['orientations']):
+                    raise ValueError('openings must be given from the first frame on')
+                g.create_dataset('openings', shape=(0,), maxshape=(None,),
+                                 dtype=self._dtype, chunks=g['orientations'].chunks,
+                                 compression='gzip', compression_opts=4)
+        elif 'openings' in g:
+            raise ValueError('this file stores openings; pass them for every frame')
         f = len(g['step'])
         off = len(g['positions'])
         for name, val in [('step', step), ('N', n), ('offset', off),
@@ -161,9 +176,13 @@ class TrajectoryWriter:
             g[name][f] = val
         g['positions'].resize(off + n, axis=0)
         g['orientations'].resize(off + n, axis=0)
+        if openings is not None:
+            g['openings'].resize(off + n, axis=0)
         if n:
             g['positions'][off:off + n] = pos.astype(self._dtype)
             g['orientations'][off:off + n] = ori.astype(self._dtype)
+            if openings is not None:
+                g['openings'][off:off + n] = opn.astype(self._dtype)
 
     def n_frames(self, phase):
         return len(self._f[phase]['step'])
@@ -178,6 +197,8 @@ class TrajectoryWriter:
         if 'positions' in g:
             g['positions'].resize(rows, axis=0)
             g['orientations'].resize(rows, axis=0)
+        if 'openings' in g:
+            g['openings'].resize(rows, axis=0)
 
     def _truncate_to_restart(self):
         info = _read_restart(self._f)
@@ -268,20 +289,26 @@ class TrajectoryReader:
         steps, pe, ke = g['step'][lo:hi], g['potential_energy'][lo:hi], g['kinetic_energy'][lo:hi]
         # one contiguous read when the stride is small, per-frame otherwise
         bulk = idx.step == 1 and ns.sum() > 0
+        has_open = 'openings' in g
         if bulk:
             a, b = int(offs[0]), int(offs[-1] + ns[-1])
             P, O = g['positions'][a:b], g['orientations'][a:b]
+            T = g['openings'][a:b] if has_open else None
         out = []
         for i in idx:
             j = i - lo
             n, o = int(ns[j]), int(offs[j])
+            t = None
             if n == 0:
                 p, q = np.zeros((0, 2), self._dtype), np.zeros(0, self._dtype)
+                t = np.zeros(0, self._dtype) if has_open else None
             elif bulk:
                 p, q = P[o - a:o - a + n], O[o - a:o - a + n]
+                t = T[o - a:o - a + n] if has_open else None
             else:
                 p, q = g['positions'][o:o + n], g['orientations'][o:o + n]
-            out.append(Frame(p, q, float(pe[j]), float(ke[j]), n, int(steps[j])))
+                t = g['openings'][o:o + n] if has_open else None
+            out.append(Frame(p, q, float(pe[j]), float(ke[j]), n, int(steps[j]), t))
         return out
 
     def read_restart(self):

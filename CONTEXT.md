@@ -22,6 +22,14 @@ _Avoid_: patch size, cutoff radius
 The angle between the A and B patch directions on a two-patch particle.
 _Avoid_: α (reserved for Morse steepness), patch angle
 
+**Design angle** (θ₀):
+The preferred opening angle of a particle with an elastic opening angle; equal to the opening angle for rigid particles.
+_Avoid_: rest angle, target angle
+
+**Opening-angle stiffness** (K):
+The stiffness, in kT/rad², of the elastic energy ½K(θ_i − θ₀)² of a particle's own opening angle θ_i; K = ∞ is the rigid particle (ADR-0003).
+_Avoid_: patch stiffness, bending stiffness (reserved for joint stiffness)
+
 **Morse steepness** (α):
 The decay constant of the patch–patch Morse attraction; it sets the patch radius.
 _Avoid_: β, ALPHA, patch width
